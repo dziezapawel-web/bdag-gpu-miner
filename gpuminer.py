@@ -11,7 +11,7 @@ import argparse, hashlib, json, os, socket, struct, subprocess, sys, threading, 
 import numpy as np
 import pyopencl as cl
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 FROZEN = getattr(sys, "frozen", False)  # running as the packaged app
 RES = getattr(sys, "_MEIPASS", HERE)  # where bundled files (the kernel) are

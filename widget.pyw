@@ -6,7 +6,8 @@ Tray icon: left click shows/hides the widget, right click opens the menu (pause,
 Settings live in config.json next to this file. The interface is English, or Polish on a Polish system
 ("lang": "en" / "pl" in config.json overrides that).
 """
-import json, locale, os, threading, urllib.request
+import json, locale, os, threading, urllib.request, webbrowser
+from datetime import datetime, timezone
 import tkinter as tk
 from tkinter import simpledialog, messagebox
 import pystray
@@ -14,7 +15,8 @@ from PIL import Image, ImageDraw
 import gpuminer
 
 CONFIG = os.path.join(gpuminer.DATA, "config.json")
-POOL_API = "https://stats.bdag-us.org/api/miner/"  # balance is shown only for the BDAG-US pool
+POOL_API = "https://stats.bdag-us.org/api/miner/"
+POOL_MINER_PAGE = "https://stats.bdag-us.org/#/miner/"  # balance is shown only for the BDAG-US pool
 DEFAULTS = {"address": "", "pool": "england.bdag-us.org", "port": 3334, "power": 100, "game_power": 0,
             "games": ["League of Legends.exe"], "lang": "", "usage_ping": True,
             "x": None, "y": None, "show_widget": False}
@@ -50,6 +52,10 @@ PL = {
     "Quit": "Zakończ",
     "Anonymous launch count": "Anonimowy licznik uruchomień",
     "Open settings folder": "Otwórz folder ustawień",
+    "last payout {} BDAG · {}": "ostatnia wypłata {} BDAG · {}",
+    "no payouts yet": "brak wypłat",
+    "payout history ↗": "historia wypłat ↗",
+    "Payout history": "Historia wypłat",
 }
 LANG = "en"
 
@@ -72,6 +78,17 @@ def load_config():
 def save_config(cfg):
     with open(CONFIG, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
+
+
+def payout_time(ts):
+    """Pool timestamp (ISO, or UTC 'YYYY/MM/DD HH:MM:SS') as a local datetime, or None."""
+    for parse in (datetime.fromisoformat, lambda s: datetime.strptime(s, "%Y/%m/%d %H:%M:%S")):
+        try:
+            t = parse(str(ts))
+            return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone()
+        except ValueError:
+            pass
+    return None
 
 
 def fmt(n, digits=2):
@@ -103,6 +120,7 @@ class Widget:
         self.status = {}
         self.stop = threading.Event()
         self.balance = None  # dict from the pool API
+        self.payouts = []
         self.balance_error = False
         self.error = None
         self.build()
@@ -125,7 +143,7 @@ class Widget:
         r.attributes("-topmost", True)
         r.attributes("-alpha", 0.94)
         r.configure(bg=BG)
-        w, h = 250, 178
+        w, h = 250, 198
         x = self.cfg["x"] if self.cfg["x"] is not None else r.winfo_screenwidth() - w - 24
         y = self.cfg["y"] if self.cfg["y"] is not None else 24
         r.geometry(f"{w}x{h}+{x}+{y}")
@@ -148,6 +166,8 @@ class Widget:
         self.earned.pack(anchor="w", padx=12)
         self.sub = tk.Label(r, text="", bg=BG, fg=MUTED, font=("Segoe UI", 8))
         self.sub.pack(anchor="w", padx=12)
+        self.payout = tk.Label(r, text="", bg=BG, fg=MUTED, font=("Segoe UI", 8))
+        self.payout.pack(anchor="w", padx=12)
 
         card = tk.Frame(r, bg=CARD)
         card.pack(fill="x", padx=12, pady=(8, 0))
@@ -157,8 +177,12 @@ class Widget:
         self.shares.pack(side="right", padx=8)
 
         a = self.cfg["address"]
-        self.foot = tk.Label(r, text=f"{a[:6]}…{a[-4:]}", bg=BG, fg=MUTED, font=("Segoe UI", 7))
-        self.foot.pack(anchor="w", padx=12, pady=(5, 0))
+        bottom = tk.Frame(r, bg=BG)
+        bottom.pack(fill="x", padx=12, pady=(5, 0))
+        self.foot = tk.Label(bottom, text=f"{a[:6]}…{a[-4:]}", bg=BG, fg=MUTED, font=("Segoe UI", 7))
+        self.foot.pack(side="left")
+        self.history = tk.Label(bottom, text=T("payout history ↗"), bg=BG, fg="#38bdf8", font=("Segoe UI", 8), cursor="hand2")
+        self.history.bind("<Button-1>", lambda e: self.open_history())
 
         for wdg in (r, top, self.state, self.earned, self.sub, card, self.rate, self.foot):
             wdg.bind("<ButtonPress-1>", self.drag_start)
@@ -185,6 +209,9 @@ class Widget:
             self.root.attributes("-topmost", True)
         else:
             self.root.withdraw()
+
+    def open_history(self):
+        webbrowser.open(POOL_MINER_PAGE + self.cfg["address"])
 
     def toggle_ping(self):
         self.cfg["usage_ping"] = not self.cfg["usage_ping"]
@@ -218,6 +245,8 @@ class Widget:
                              ui(lambda: self.set_visible(not self.cfg["show_widget"])), default=True),
             pystray.MenuItem(lambda item: T("Resume mining") if self.status.get("paused") else T("Pause"),
                              ui(self.toggle_pause)),
+            pystray.MenuItem(T("Payout history"), ui(self.open_history),
+                             visible=lambda item: "bdag-us.org" in self.cfg["pool"]),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(T("Anonymous launch count"), ui(self.toggle_ping),
                              checked=lambda item: bool(self.cfg["usage_ping"])),
@@ -256,7 +285,9 @@ class Widget:
                 try:
                     req = urllib.request.Request(POOL_API + self.cfg["address"], headers={"User-Agent": "bdag-gpu-miner"})
                     with urllib.request.urlopen(req, timeout=15) as resp:
-                        self.balance = json.load(resp).get("balance")
+                        data = json.load(resp)
+                    self.balance = data.get("balance")
+                    self.payouts = data.get("payouts") or []
                     self.balance_error = False
                 except (OSError, ValueError):
                     self.balance_error = True
@@ -300,6 +331,18 @@ class Widget:
                 pass
         elif self.balance_error:
             self.sub.config(text=T("pool not responding"))
+        if "bdag-us.org" in self.cfg["pool"] and b:
+            dated = [(payout_time(p.get("ts")), p) for p in self.payouts]
+            dated = [d for d in dated if d[0]]
+            if dated:
+                when, last = max(dated, key=lambda d: d[0])
+                try:
+                    self.payout.config(text=T("last payout {} BDAG · {}", fmt(float(last.get("amount", 0))), when.strftime("%d.%m %H:%M")))
+                except (TypeError, ValueError):
+                    pass
+            else:
+                self.payout.config(text=T("no payouts yet"))
+            self.history.pack(side="right")
         if not self.stop.is_set():
             self.root.after(1000, self.refresh)
 
