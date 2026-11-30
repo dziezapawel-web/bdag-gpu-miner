@@ -16,8 +16,20 @@ import gpuminer
 
 CONFIG = os.path.join(gpuminer.DATA, "config.json")
 POOL_API = "https://stats.bdag-us.org/api/miner/"
+BDAGNODE_API = "https://bdagnode.org/pool/api/miner/"  # same answer shape, static files
+
+
+def pool_api(pool):
+    """Address of the miner-balance API for pools we know how to read, else None."""
+    if "bdag-us.org" in pool:
+        return POOL_API
+    if "bdagnode.org" in pool:
+        return BDAGNODE_API
+    return None
+
 POOL_MINER_PAGE = "https://stats.bdag-us.org/#/miner/"  # balance is shown only for the BDAG-US pool
-DEFAULTS = {"address": "", "pool": "england.bdag-us.org", "port": 3334, "power": 100, "game_power": 0,
+DEFAULTS = {"address": "", "pool": "england.bdag-us.org", "port": 3334, "backup_pool": "", "backup_port": 3334,
+            "power": 100, "game_power": 0,
             "games": ["League of Legends.exe"], "lang": "", "usage_ping": True,
             "x": None, "y": None, "show_widget": False}
 
@@ -34,6 +46,8 @@ PL = {
     "Connecting to the pool…": "Łączenie z pulą…",
     "Mining · {}%": "Kopie · {}%",
     "Mining · {} MH/s": "Kopie · {} MH/s",
+    "Backup pool · {}%": "Pula zapasowa · {}%",
+    "Backup pool · {} MH/s": "Pula zapasowa · {} MH/s",
     "Paused · game running": "Pauza · gra w toku",
     "Paused": "Pauza",
     "Stopped": "Zatrzymana",
@@ -264,7 +278,8 @@ class Widget:
             mined = T("Mined: —")
         if self.error:
             return mined, T("Error")
-        state = {"mining": T("Mining · {} MH/s", fmt(s.get("rate", 0) / 1e6)), "game": T("Paused · game running"),
+        mining = "Backup pool · {} MH/s" if s.get("on_backup") else "Mining · {} MH/s"
+        state = {"mining": T(mining, fmt(s.get("rate", 0) / 1e6)), "game": T("Paused · game running"),
                  "paused": T("Paused"), "connecting": T("Connecting to the pool…"),
                  "stopped": T("Stopped")}.get(s.get("state"), T("Starting…"))
         return mined, state
@@ -274,16 +289,18 @@ class Widget:
         c = self.cfg
         try:
             self.miner.mine(c["address"], c["pool"], c["port"], c["power"], c["game_power"],
-                            status=self.status, stop=self.stop)
+                            status=self.status, stop=self.stop,
+                            backup_host=c.get("backup_pool"), backup_port=c.get("backup_port") or 3334)
         except BaseException as e:  # shown in the widget; details go to miner.log
             self.error = str(e)[:60] or type(e).__name__
             self.miner.log(f"miner stopped with an error: {e!r}")
 
     def poll_balance(self):
         while not self.stop.is_set():
-            if "bdag-us.org" in self.cfg["pool"]:
+            api = pool_api(self.cfg["pool"])
+            if api:
                 try:
-                    req = urllib.request.Request(POOL_API + self.cfg["address"], headers={"User-Agent": "bdag-gpu-miner"})
+                    req = urllib.request.Request(api + self.cfg["address"].lower(), headers={"User-Agent": "bdag-gpu-miner"})
                     with urllib.request.urlopen(req, timeout=15) as resp:
                         data = json.load(resp)
                     self.balance = data.get("balance")
@@ -300,7 +317,8 @@ class Widget:
         label, color = {
             "starting": (T("Starting…"), MUTED),
             "connecting": (T("Connecting to the pool…"), WARN),
-            "mining": (T("Mining · {}%", pct), ACCENT),
+            # yellow while on the backup pool: it works, but the main pool is not giving work
+            "mining": (T("Backup pool · {}%", pct), WARN) if s.get("on_backup") else (T("Mining · {}%", pct), ACCENT),
             "game": (T("Paused · game running"), WARN),
             "paused": (T("Paused"), WARN),
             "stopped": (T("Stopped"), MUTED),
@@ -319,7 +337,7 @@ class Widget:
         self.shares.config(text=T("shares {}", s.get("accepted", 0)) + (T(" · rej. {}", rej) if rej else ""))
 
         b = self.balance
-        if "bdag-us.org" not in self.cfg["pool"]:
+        if not pool_api(self.cfg["pool"]):
             self.earned.config(text="—")
             self.sub.config(text=T("balance: see the pool's website"))
         elif b:

@@ -70,6 +70,7 @@ tested. Game detection and the tray app are Windows-only.
 |---|---|---|
 | `address` | payout address | asked on first start |
 | `pool`, `port` | stratum pool | `england.bdag-us.org`, `3334` |
+| `backup_pool`, `backup_port` | second pool, used while the main pool gives no work for 20 s; the miner returns by itself after 45 s of steady work on the main pool | empty (off), `3334` |
 | `power` | share of time the card works, in percent | `100` |
 | `game_power` | the same while a game runs; `0` pauses | `0` |
 | `games` | process names that count as a game | `["League of Legends.exe"]` |

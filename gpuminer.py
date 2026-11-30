@@ -11,7 +11,7 @@ import argparse, hashlib, json, os, socket, struct, subprocess, sys, threading, 
 import numpy as np
 import pyopencl as cl
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 FROZEN = getattr(sys, "frozen", False)  # running as the packaged app
 RES = getattr(sys, "_MEIPASS", HERE)  # where bundled files (the kernel) are
@@ -41,6 +41,9 @@ def usage_ping():
 M32 = 0xFFFFFFFF
 MAX_HITS = 15  # must match the kernel
 MAX_SUBMITS_PER_SECOND = 4
+JOB_MAX_AGE = 30     # seconds; this chain's pools send a new job about once a second
+FAILOVER_AFTER = 20  # seconds without work on the main pool before the backup pool takes over
+RETURN_AFTER = 45    # seconds of steady work on the main pool before going back to it
 LOG_FILE = None  # set by the tray app, which has no console
 
 
@@ -230,17 +233,36 @@ def build_header(job, extranonce1):
 
 
 class Pool:
-    def __init__(self, host, port, user):
+    def __init__(self, host, port, user, label=""):
         self.host, self.port, self.user = host, port, user
+        self.label = label  # prefix for this pool's log lines; empty for the main pool
         self.lock = threading.Lock()
         self.sock = None
         self.extranonce1 = ""
         self.diff = 1.0
         self.job = None
         self.job_seq = 0
+        self.job_time = 0.0  # time.monotonic() of the last job received
         self.accepted = self.rejected = 0
         self.next_id = 100
+        self.closed = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
+
+    def has_work(self):
+        """True while the pool keeps sending jobs.
+
+        A pool can stay connected and still have nothing to mine (its node is resyncing, say): the last job
+        it sent is then stale, and hashing it would be wasted.
+        """
+        return self.job is not None and bool(self.extranonce1) and time.monotonic() - self.job_time <= JOB_MAX_AGE
+
+    def close(self):
+        """Ends the connection for good (the backup pool, once the main pool is back)."""
+        self.closed.set()
+        try:
+            self.sock.close()
+        except (OSError, AttributeError):
+            pass
 
     def _send(self, obj):
         try:
@@ -250,11 +272,11 @@ class Pool:
 
     def _run(self):
         delay = 2
-        while True:
+        while not self.closed.is_set():
             try:
                 self.sock = socket.create_connection((self.host, self.port), timeout=15)
                 self.sock.settimeout(300)
-                log(f"connected to {self.host}:{self.port}")
+                log(f"{self.label}connected to {self.host}:{self.port}")
                 self._send({"id": 1, "method": "mining.subscribe", "params": [f"bdag-gpu-miner/{VERSION}"]})
                 buf = b""
                 while True:
@@ -268,10 +290,12 @@ class Pool:
                         if line.strip():
                             self._on(json.loads(line))
             except (OSError, ValueError) as e:
-                log(f"pool connection lost ({e}); retrying in {delay}s")
                 with self.lock:
                     self.job = None
-                time.sleep(delay)
+                if self.closed.is_set():
+                    break
+                log(f"{self.label}pool connection lost ({e}); retrying in {delay}s")
+                self.closed.wait(delay)
                 delay = min(delay * 2, 60)
 
     def _on(self, m):
@@ -280,23 +304,24 @@ class Pool:
             self.extranonce1 = m["result"][1]
             self._send({"id": 2, "method": "mining.authorize", "params": [self.user, "x"]})
         elif mid == 2:
-            log("authorized" if m.get("result") else f"authorization failed: {m.get('error')}")
+            log(f"{self.label}authorized" if m.get("result") else f"{self.label}authorization failed: {m.get('error')}")
         elif method == "mining.set_difficulty":
             diff = float(m["params"][0])
             if diff != self.diff:
-                log(f"pool difficulty {diff:g}")
+                log(f"{self.label}pool difficulty {diff:g}")
             self.diff = diff
         elif method == "mining.notify":
             p = m["params"]
             with self.lock:
                 self.job = {"id": p[0], "prevhash": p[1], "version": p[2], "bits": p[3], "ntime": p[4]}
                 self.job_seq += 1
+                self.job_time = time.monotonic()
         elif mid is not None and mid >= 100:
             if m.get("result") is True:
                 self.accepted += 1
             else:
                 self.rejected += 1
-                log(f"share rejected: {json.dumps(m.get('error'))}")
+                log(f"{self.label}share rejected: {json.dumps(m.get('error'))}")
 
     def submit(self, job, nonce):
         self.next_id += 1
@@ -329,20 +354,28 @@ def difficulty_scale(pool_host, scale=0):
     """
     if scale and scale > 0:
         return scale
-    return 65536.0 if pool_host.endswith("bdag-us.org") else 1.0
+    # bdagnode.org runs the same pool software as BDAG-US (shares accepted with this scale, 29 Nov 2026)
+    return 65536.0 if pool_host.endswith(("bdag-us.org", "bdagnode.org")) else 1.0
 
 
 def mine(address, pool_host="england.bdag-us.org", port=3334, power=100, game_power=0, scale=0, seconds=0,
-         device=None, status=None, stop=None, retune=False):
+         device=None, status=None, stop=None, retune=False, backup_host=None, backup_port=3334):
     """Mines until `stop` is set (or `seconds` pass). `status` (a dict) is kept up to date for a UI.
 
     power / game_power: GPU duty cycle in percent normally / while a game runs (0 = pause).
     status["paused"] set by the UI pauses mining; status["power"] may be changed while running.
+    backup_host: a second pool to mine on while the main pool gives no work (its node is down or resyncing).
+    The miner goes back to the main pool by itself; status["on_backup"] tells a UI which pool is in use.
     """
     status = status if status is not None else {}
     stop = stop or threading.Event()
     scale = difficulty_scale(pool_host, scale)
-    status.update(state="starting", rate=0.0, accepted=0, rejected=0, game=False, power=power, game_power=game_power)
+    backup_host = (backup_host or "").strip() or None
+    if backup_host == pool_host and backup_port == port:
+        backup_host = None
+    backup_scale = difficulty_scale(backup_host) if backup_host else 0
+    status.update(state="starting", rate=0.0, accepted=0, rejected=0, game=False, power=power, game_power=game_power,
+                  pool=pool_host, on_backup=False)
 
     def watch_game():
         while not stop.is_set():
@@ -357,12 +390,20 @@ def mine(address, pool_host="england.bdag-us.org", port=3334, power=100, game_po
     gap, batch, tuned_rate = autotune(dev, retune)
     gpu = Gpu(dev, gap, batch)
     gpu.self_test()
-    chain = max(1, min(16, round(0.03 * tuned_rate / batch)))  # about 30 ms of work per call
+    # About 15 ms of work per call. A new job is noticed, and a found share is sent, only between calls,
+    # and on this chain the job changes about 1.2 times a second, so long calls turn into stale shares.
+    # Measured on an RX 9060 XT (29 Nov 2026): 31 ms calls 1.043 MH/s, 16 ms 1.031, 8 ms 1.011, 4 ms 0.978;
+    # counting the work lost to staleness, 16 ms comes out best (about +0.8% over 31 ms).
+    chain = max(1, min(16, round(0.015 * tuned_rate / batch)))
     log(f"kernel: lookup gap {gap}, batch {batch} x{chain}, self-test passed")
-    pool = Pool(pool_host, port, address)
+    main = Pool(pool_host, port, address)
+    backup = None  # connected only while the main pool has no work
+    pool = main    # the pool being mined on
+    main_bad_since = main_good_since = None
+    old_accepted = old_rejected = 0  # shares counted on backup connections that are closed again
 
     nonce = int.from_bytes(os.urandom(4), "little")
-    seq, job = -1, None
+    seq, job = None, None
     hashes = submitted = 0
     recent = []
     t_start = t_report = time.time()
@@ -370,13 +411,37 @@ def mine(address, pool_host="england.bdag-us.org", port=3334, power=100, game_po
     last_state = None
     try:
         while not stop.is_set() and (not seconds or time.time() - t_start < seconds):
-            status["accepted"], status["rejected"] = pool.accepted, pool.rejected
+            # Which pool to mine on. The main pool is left only after FAILOVER_AFTER seconds without work,
+            # and taken back after RETURN_AFTER seconds of steady work, so a short hiccup changes nothing.
+            mono = time.monotonic()
+            if main.has_work():
+                main_bad_since, main_good_since = None, main_good_since or mono
+            else:
+                main_good_since, main_bad_since = None, main_bad_since or mono
+            if backup_host:
+                if pool is main and main_bad_since and mono - main_bad_since >= FAILOVER_AFTER:
+                    if backup is None:
+                        log(f"main pool has given no work for {FAILOVER_AFTER}s - connecting to the backup pool")
+                        backup = Pool(backup_host, backup_port, address, "backup: ")
+                    elif backup.has_work():
+                        pool = backup
+                        log(f"mining on the backup pool {backup_host} until the main pool is back")
+                elif backup is not None and main_good_since and mono - main_good_since >= RETURN_AFTER:
+                    if pool is backup:
+                        pool = main
+                        log(f"main pool {pool_host} is back - returning to it")
+                    old_accepted, old_rejected = old_accepted + backup.accepted, old_rejected + backup.rejected
+                    backup.close()
+                    backup = None
+            status["accepted"] = old_accepted + main.accepted + (backup.accepted if backup else 0)
+            status["rejected"] = old_rejected + main.rejected + (backup.rejected if backup else 0)
+            status["pool"], status["on_backup"] = pool.host, pool is not main
             pct = status["game_power"] if status["game"] else status["power"]
             if status.get("paused"):
                 pct = 0
             with pool.lock:
                 cur, cur_seq = pool.job, pool.job_seq
-            if cur is None or not pool.extranonce1:
+            if cur is None or not pool.has_work():
                 state = "connecting"
             elif pct <= 0:
                 state = "game" if status["game"] and not status.get("paused") else "paused"
@@ -392,10 +457,11 @@ def mine(address, pool_host="england.bdag-us.org", port=3334, power=100, game_po
                 t_report, h_report = time.time(), hashes
                 stop.wait(0.3)
                 continue
-            if cur_seq != seq:
-                seq, job = cur_seq, cur
+            if (pool, cur_seq) != seq:
+                seq, job = (pool, cur_seq), cur
                 gpu.set_header(build_header(job, pool.extranonce1))
-            target = min(int(0x0000FFFF00000000 / (max(pool.diff, 1e-9) * scale)), (1 << 64) - 1)
+            cur_scale = scale if pool is main else backup_scale
+            target = min(int(0x0000FFFF00000000 / (max(pool.diff, 1e-9) * cur_scale)), (1 << 64) - 1)
             # At reduced power: single short batches with pauses, so other programs get the card often.
             n_batches = chain if pct >= 100 else 1
             t0 = time.perf_counter()
@@ -418,15 +484,18 @@ def mine(address, pool_host="england.bdag-us.org", port=3334, power=100, game_po
                 t_report, h_report = now, hashes
                 status["ticks"] = status.get("ticks", 0) + 1
                 if status["ticks"] % 6 == 0:
-                    log(f"{status['rate'] / 1e6:.3f} MH/s | shares sent {submitted}, accepted {pool.accepted}, "
-                        f"rejected {pool.rejected} | difficulty {pool.diff:g}")
+                    log(f"{status['rate'] / 1e6:.3f} MH/s | shares sent {submitted}, accepted {status['accepted']}, "
+                        f"rejected {status['rejected']} | difficulty {pool.diff:g}"
+                        + (" | on the backup pool" if pool is not main else ""))
     except KeyboardInterrupt:
         pass
     time.sleep(1.5)  # let the last answers arrive
-    status.update(state="stopped", rate=0.0, accepted=pool.accepted, rejected=pool.rejected)
+    accepted = old_accepted + main.accepted + (backup.accepted if backup else 0)
+    rejected = old_rejected + main.rejected + (backup.rejected if backup else 0)
+    status.update(state="stopped", rate=0.0, accepted=accepted, rejected=rejected)
     sec = time.time() - t_start
     log(f"stopped after {sec:.0f}s: {hashes} hashes ({hashes / max(sec, 1) / 1e6:.3f} MH/s average), "
-        f"sent {submitted}, accepted {pool.accepted}, rejected {pool.rejected}")
+        f"sent {submitted}, accepted {accepted}, rejected {rejected}")
 
 
 def valid_address(a):
@@ -438,6 +507,8 @@ def main():
     ap.add_argument("address", nargs="?", help="payout address (0x...)")
     ap.add_argument("--pool", default="england.bdag-us.org")
     ap.add_argument("--port", type=int, default=3334)
+    ap.add_argument("--backup-pool", default="", help="second pool, used while the main pool gives no work")
+    ap.add_argument("--backup-port", type=int, default=3334)
     ap.add_argument("--power", type=int, default=100, help="GPU duty cycle in percent (1-100)")
     ap.add_argument("--game-power", type=int, default=0, help="duty cycle while a game runs (0 = pause)")
     ap.add_argument("--diff-scale", type=float, default=0, help="pool difficulty scale; default: chosen for the pool")
@@ -464,7 +535,7 @@ def main():
     if not a.no_ping:
         usage_ping()
     mine(a.address, a.pool, a.port, min(100, max(1, a.power)), min(100, max(0, a.game_power)), a.diff_scale,
-         a.seconds, a.device, retune=a.retune)
+         a.seconds, a.device, retune=a.retune, backup_host=a.backup_pool, backup_port=a.backup_port)
 
 
 if __name__ == "__main__":
