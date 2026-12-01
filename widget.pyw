@@ -27,9 +27,25 @@ def pool_api(pool):
         return BDAGNODE_API
     return None
 
+RPC_URL = "https://rpc.bdagnode.org"   # read-only balance lookup in direct mode
+DIRECT_PORT = 3335                     # bdagnode.org direct mode: the network pays blocks straight to the address
+
+
+def is_direct(cfg):
+    return "bdagnode.org" in cfg.get("pool", "") and int(cfg.get("port") or 0) == DIRECT_PORT
+
+
+def wallet_balance(address):
+    """Balance of the address on the chain, in BDAG (a read-only question to the public RPC)."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_getBalance", "params": [address, "latest"]}).encode()
+    req = urllib.request.Request(RPC_URL, body, {"content-type": "application/json", "User-Agent": "bdag-gpu-miner"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return int(json.load(resp)["result"], 16) / 1e18
+
+
 POOL_MINER_PAGE = "https://stats.bdag-us.org/#/miner/"  # balance is shown only for the BDAG-US pool
 DEFAULTS = {"address": "", "pool": "england.bdag-us.org", "port": 3334, "backup_pool": "", "backup_port": 3334,
-            "power": 100, "game_power": 0,
+            "power": 100, "game_power": 0, "max_temp": 0,
             "games": ["League of Legends.exe"], "lang": "", "usage_ping": True,
             "x": None, "y": None, "show_widget": False}
 
@@ -40,6 +56,10 @@ PL = {
     "Your 0x payout address:": "Adres 0x, na który ma kopać karta:",
     "That is not a valid 0x address (42 characters).": "To nie jest poprawny adres 0x (42 znaki).",
     "MINED": "WYKOPANE",
+    "WALLET": "PORTFEL",
+    "Wallet: {} BDAG": "Portfel: {} BDAG",
+    "direct mode · since start {}": "tryb bezpośredni · od startu {}",
+    "direct mode · balance not read yet": "tryb bezpośredni · saldo jeszcze nieodczytane",
     "Mined: {} BDAG": "Wykopane: {} BDAG",
     "Mined: —": "Wykopane: —",
     "Starting…": "Uruchamianie…",
@@ -175,7 +195,9 @@ class Widget:
         self.pause_btn.pack(side="right", padx=(0, 8))
         self.pause_btn.bind("<Button-1>", lambda e: self.toggle_pause())
 
-        tk.Label(r, text=T("MINED"), bg=BG, fg=MUTED, font=("Segoe UI", 7, "bold")).pack(anchor="w", padx=12, pady=(8, 0))
+        self.mined_label = tk.Label(r, text=T("WALLET") if is_direct(self.cfg) else T("MINED"), bg=BG, fg=MUTED,
+                                    font=("Segoe UI", 7, "bold"))
+        self.mined_label.pack(anchor="w", padx=12, pady=(8, 0))
         self.earned = tk.Label(r, text="—", bg=BG, fg=TEXT, font=("Segoe UI", 20, "bold"))
         self.earned.pack(anchor="w", padx=12)
         self.sub = tk.Label(r, text="", bg=BG, fg=MUTED, font=("Segoe UI", 8))
@@ -272,8 +294,13 @@ class Widget:
     def summary(self):
         """(mined line, state line) for the tray menu and tooltip."""
         b, s = self.balance, self.status
+        if is_direct(self.cfg):
+            w = getattr(self, "wallet", None)
+            mined = T("Wallet: {} BDAG", fmt(w)) if w is not None else T("Mined: —")
+            b = None
         try:
-            mined = T("Mined: {} BDAG", fmt(float(b.get("earned", 0)))) if b else T("Mined: —")
+            if not is_direct(self.cfg):
+                mined = T("Mined: {} BDAG", fmt(float(b.get("earned", 0)))) if b else T("Mined: —")
         except (TypeError, ValueError):
             mined = T("Mined: —")
         if self.error:
@@ -290,7 +317,8 @@ class Widget:
         try:
             self.miner.mine(c["address"], c["pool"], c["port"], c["power"], c["game_power"],
                             status=self.status, stop=self.stop,
-                            backup_host=c.get("backup_pool"), backup_port=c.get("backup_port") or 3334)
+                            backup_host=c.get("backup_pool"), backup_port=c.get("backup_port") or 3334,
+                            max_temp=int(c.get("max_temp") or 0))
         except BaseException as e:  # shown in the widget; details go to miner.log
             self.error = str(e)[:60] or type(e).__name__
             self.miner.log(f"miner stopped with an error: {e!r}")
@@ -298,7 +326,16 @@ class Widget:
     def poll_balance(self):
         while not self.stop.is_set():
             api = pool_api(self.cfg["pool"])
-            if api:
+            if is_direct(self.cfg):
+                # direct mode has no pool account: show what is really on the address
+                try:
+                    self.wallet = wallet_balance(self.cfg["address"])
+                    if getattr(self, "wallet_start", None) is None:
+                        self.wallet_start = self.wallet
+                    self.balance_error = False
+                except (OSError, ValueError, KeyError, TypeError):
+                    self.balance_error = True
+            elif api:
                 try:
                     req = urllib.request.Request(api + self.cfg["address"].lower(), headers={"User-Agent": "bdag-gpu-miner"})
                     with urllib.request.urlopen(req, timeout=15) as resp:
@@ -332,12 +369,22 @@ class Widget:
         self.tray.title = " · ".join(self.summary())[:120]
         self.tray.update_menu()
         self.pause_btn.config(text="▶" if s.get("paused") else "⏸")
-        self.rate.config(text=f"{fmt(s.get('rate', 0) / 1e6)} MH/s")
+        self.rate.config(text=f"{fmt(s.get('rate', 0) / 1e6)} MH/s" + (f" · {s['temp']}°C" if s.get('temp') else ""))
         rej = s.get("rejected", 0)
         self.shares.config(text=T("shares {}", s.get("accepted", 0)) + (T(" · rej. {}", rej) if rej else ""))
 
         b = self.balance
-        if not pool_api(self.cfg["pool"]):
+        if is_direct(self.cfg):
+            b = None
+            w = getattr(self, "wallet", None)
+            if w is None:
+                self.earned.config(text="—")
+                self.sub.config(text=T("direct mode · balance not read yet"))
+            else:
+                self.earned.config(text=f"{fmt(w)} BDAG")
+                self.sub.config(text=T("direct mode · since start {}", f"{w - self.wallet_start:+,.2f}".replace(",", " "))
+                                     + (T(" · (old)") if self.balance_error else ""))
+        elif not pool_api(self.cfg["pool"]):
             self.earned.config(text="—")
             self.sub.config(text=T("balance: see the pool's website"))
         elif b:

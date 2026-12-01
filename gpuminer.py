@@ -11,7 +11,7 @@ import argparse, hashlib, json, os, socket, struct, subprocess, sys, threading, 
 import numpy as np
 import pyopencl as cl
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 FROZEN = getattr(sys, "frozen", False)  # running as the packaged app
 RES = getattr(sys, "_MEIPASS", HERE)  # where bundled files (the kernel) are
@@ -345,6 +345,95 @@ def game_running():
     return any(f'"{name.lower()}"' in out for name in GAME_PROCESSES)
 
 
+# ---------------------------------------------------------------- temperature
+class CardTemp:
+    """Reads the card's temperatures: AMD through the driver's own library, Nvidia through nvidia-smi.
+
+    read() gives {"edge": °C, "memory": °C, "hotspot": °C} with the sensors the card has, or {} when nothing
+    can be read (then the temperature limit is not applied and the log says so).
+    """
+    AMD_SENSORS = {8: "edge", 9: "memory", 27: "hotspot"}  # indexes in the driver's sensor table
+
+    def __init__(self):
+        self.adl = self.ctx = self.buf = None
+        self.adapters = 0
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            self.ct = ctypes
+            adl = ctypes.WinDLL("atiadlxx.dll")
+            self._malloc = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_int)(lambda n: ctypes.cdll.msvcrt.malloc(n))
+            ctypes.cdll.msvcrt.malloc.restype = ctypes.c_void_p
+            ctx = ctypes.c_void_p()
+            if adl.ADL2_Main_Control_Create(self._malloc, 1, ctypes.byref(ctx)) != 0:
+                return
+            n = ctypes.c_int()
+            adl.ADL2_Adapter_NumberOfAdapters_Get(ctx, ctypes.byref(n))
+            self.adl, self.ctx, self.adapters = adl, ctx, n.value
+            self.buf = (ctypes.c_int * 513)()  # size, then 256 x (supported, value)
+        except (OSError, AttributeError):
+            self.adl = None
+
+    def read(self):
+        out = {}
+        if self.adl:
+            for a in range(self.adapters):
+                self.ct.memset(self.buf, 0, self.ct.sizeof(self.buf))
+                if self.adl.ADL2_New_QueryPMLogData_Get(self.ctx, a, self.buf) != 0:
+                    continue
+                for idx, name in self.AMD_SENSORS.items():
+                    if self.buf[1 + idx * 2] and 0 < self.buf[2 + idx * 2] < 150:
+                        out[name] = max(out.get(name, 0), self.buf[2 + idx * 2])
+            if out:
+                return out
+        try:
+            txt = subprocess.run(["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=5,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            vals = [int(v) for v in txt.split() if v.strip().isdigit()]
+            if vals:
+                out["edge"] = max(vals)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        return out
+
+
+def thermal_guard(status, stop, max_temp):
+    """Keeps the hottest of the card's core and memory at or under max_temp by lowering the duty cycle.
+
+    Writes status["temp"] (hottest of core and memory), status["temps"] (all sensors) and status["thermal"]
+    (0.0-1.0, the share of the chosen power the card may use right now). The hotspot sensor is shown but not
+    steered on: by design it runs well above the core.
+    """
+    sensors = CardTemp()
+    if not sensors.read():
+        log(f"temperature limit {max_temp} C is set, but this card's temperature cannot be read - limit not applied")
+        return
+    log(f"temperature limit: {max_temp} C (hottest of core and memory); power is lowered to hold it")
+    share, last_log = 1.0, 0.0
+    while not stop.is_set():
+        t = sensors.read()
+        hot = max([v for k, v in t.items() if k != "hotspot"] or [0])
+        if hot:
+            if status.get("state") == "mining":
+                if hot >= max_temp + 8:
+                    share = 0.0                      # far over: stop until it has cooled
+                elif share == 0.0:
+                    share = 0.3 if hot <= max_temp - 2 else 0.0
+                else:
+                    # small steps: memory temperature follows a change of power only after tens of seconds
+                    share = min(1.0, max(0.1, share + 0.01 * (max_temp - 1 - hot)))
+            elif hot <= max_temp - 2:
+                share = max(share, 0.3)              # paused or waiting: come back gently
+            status["temp"], status["temps"], status["thermal"] = hot, t, share
+            if time.time() - last_log >= 300:
+                last_log = time.time()
+                log("temperature " + ", ".join(f"{k} {v} C" for k, v in sorted(t.items()))
+                    + f" | limit {max_temp} C | allowed power {share * 100:.0f}%")
+        stop.wait(3)
+
+
 # ---------------------------------------------------------------- mining loop
 def difficulty_scale(pool_host, scale=0):
     """Hashes that difficulty 1 stands for, in units of 2^16.
@@ -359,7 +448,7 @@ def difficulty_scale(pool_host, scale=0):
 
 
 def mine(address, pool_host="england.bdag-us.org", port=3334, power=100, game_power=0, scale=0, seconds=0,
-         device=None, status=None, stop=None, retune=False, backup_host=None, backup_port=3334):
+         device=None, status=None, stop=None, retune=False, backup_host=None, backup_port=3334, max_temp=0):
     """Mines until `stop` is set (or `seconds` pass). `status` (a dict) is kept up to date for a UI.
 
     power / game_power: GPU duty cycle in percent normally / while a game runs (0 = pause).
@@ -383,6 +472,8 @@ def mine(address, pool_host="england.bdag-us.org", port=3334, power=100, game_po
             stop.wait(5)
 
     threading.Thread(target=watch_game, daemon=True).start()
+    if max_temp and max_temp > 0:
+        threading.Thread(target=thermal_guard, args=(status, stop, max_temp), daemon=True).start()
 
     dev = pick_device(device)
     status["gpu"] = dev.name
@@ -439,20 +530,26 @@ def mine(address, pool_host="england.bdag-us.org", port=3334, power=100, game_po
             pct = status["game_power"] if status["game"] else status["power"]
             if status.get("paused"):
                 pct = 0
+            cooling = False
+            if pct > 0 and status.get("thermal", 1.0) < 1.0:   # the temperature limit lowers the power
+                pct = pct * status["thermal"]
+                cooling = pct <= 0
             with pool.lock:
                 cur, cur_seq = pool.job, pool.job_seq
             if cur is None or not pool.has_work():
                 state = "connecting"
+            elif cooling:
+                state = "mining"   # the temperature guard steers only while the state is "mining"
             elif pct <= 0:
                 state = "game" if status["game"] and not status.get("paused") else "paused"
             else:
                 state = "mining"
             if state != last_state:
                 log({"connecting": "waiting for the pool", "game": "game detected - mining paused",
-                     "paused": "paused", "mining": f"mining at {pct}%"}[state])
+                     "paused": "paused", "mining": f"mining at {status['power']}%"}[state])
                 last_state = state
             status["state"] = state
-            if state != "mining":
+            if state != "mining" or cooling:
                 status["rate"] = 0.0
                 t_report, h_report = time.time(), hashes
                 stop.wait(0.3)
@@ -511,6 +608,8 @@ def main():
     ap.add_argument("--backup-port", type=int, default=3334)
     ap.add_argument("--power", type=int, default=100, help="GPU duty cycle in percent (1-100)")
     ap.add_argument("--game-power", type=int, default=0, help="duty cycle while a game runs (0 = pause)")
+    ap.add_argument("--max-temp", type=int, default=0,
+                    help="keep the card's core and memory at or under this many degrees C by lowering power (0 = off)")
     ap.add_argument("--diff-scale", type=float, default=0, help="pool difficulty scale; default: chosen for the pool")
     ap.add_argument("--seconds", type=int, default=0, help="stop after this many seconds (0 = run until Ctrl+C)")
     ap.add_argument("--device", default=None, help="part of the OpenCL device name")
@@ -535,7 +634,8 @@ def main():
     if not a.no_ping:
         usage_ping()
     mine(a.address, a.pool, a.port, min(100, max(1, a.power)), min(100, max(0, a.game_power)), a.diff_scale,
-         a.seconds, a.device, retune=a.retune, backup_host=a.backup_pool, backup_port=a.backup_port)
+         a.seconds, a.device, retune=a.retune, backup_host=a.backup_pool, backup_port=a.backup_port,
+         max_temp=a.max_temp)
 
 
 if __name__ == "__main__":

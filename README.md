@@ -73,6 +73,7 @@ tested. Game detection and the tray app are Windows-only.
 | `backup_pool`, `backup_port` | second pool, used while the main pool gives no work for 20 s; the miner returns by itself after 45 s of steady work on the main pool | empty (off), `3334` |
 | `power` | share of time the card works, in percent | `100` |
 | `game_power` | the same while a game runs; `0` pauses | `0` |
+| `max_temp` | keep the card's core and memory at or under this many °C by lowering power; `0` = off (AMD: core and memory, Nvidia: core only) | `0` |
 | `games` | process names that count as a game | `["League of Legends.exe"]` |
 | `lang` | `en` or `pl`; empty follows the system | empty |
 | `usage_ping` | anonymous launch count, see below | `true` |
