@@ -11,7 +11,7 @@ import argparse, hashlib, json, os, socket, struct, subprocess, sys, threading, 
 import numpy as np
 import pyopencl as cl
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 FROZEN = getattr(sys, "frozen", False)  # running as the packaged app
 RES = getattr(sys, "_MEIPASS", HERE)  # where bundled files (the kernel) are
@@ -502,6 +502,9 @@ def mine(address, pool_host="england.bdag-us.org", port=3334, power=100, game_po
     last_state = None
     try:
         while not stop.is_set() and (not seconds or time.time() - t_start < seconds):
+            # Heartbeat for the widget's watchdog: after Windows sleep the GPU call can hang for good
+            # (seen 4 Dec 2026: no hashing for 3 hours after waking up), and then only a restart helps.
+            status["beat"] = time.monotonic()
             # Which pool to mine on. The main pool is left only after FAILOVER_AFTER seconds without work,
             # and taken back after RETURN_AFTER seconds of steady work, so a short hiccup changes nothing.
             mono = time.monotonic()

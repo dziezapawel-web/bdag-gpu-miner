@@ -6,7 +6,7 @@ Tray icon: left click shows/hides the widget, right click opens the menu (pause,
 Settings live in config.json next to this file. The interface is English, or Polish on a Polish system
 ("lang": "en" / "pl" in config.json overrides that).
 """
-import json, locale, os, threading, urllib.request, webbrowser
+import json, locale, os, subprocess, sys, threading, time, urllib.request, webbrowser
 from datetime import datetime, timezone
 import tkinter as tk
 from tkinter import simpledialog, messagebox
@@ -130,6 +130,21 @@ def fmt(n, digits=2):
     return s.replace(",", " ").replace(".", ",") if LANG == "pl" else s
 
 
+WATCHDOG_EVERY = 30   # seconds between watchdog checks
+WATCHDOG_CHECKS = 3   # checks in a row without a heartbeat before the app restarts itself
+
+
+def restart_app():
+    """Starts a fresh copy of this app and ends this one at once (a hung GPU call cannot be stopped otherwise)."""
+    if getattr(sys, "frozen", False):        # the packaged BDAG Miner.exe
+        cmd = [sys.executable] + sys.argv[1:]
+    else:
+        cmd = [sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:]
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(cmd, cwd=os.path.dirname(os.path.abspath(sys.argv[0])), creationflags=flags, close_fds=True)
+    os._exit(0)
+
+
 class Widget:
     def __init__(self):
         global LANG
@@ -163,6 +178,7 @@ class Widget:
             gpuminer.usage_ping()
         threading.Thread(target=self.run_miner, daemon=True).start()
         threading.Thread(target=self.poll_balance, daemon=True).start()
+        threading.Thread(target=self.watchdog, daemon=True).start()
         self.refresh()
 
     # ---------------------------------------------------------------- widget
@@ -322,6 +338,24 @@ class Widget:
         except BaseException as e:  # shown in the widget; details go to miner.log
             self.error = str(e)[:60] or type(e).__name__
             self.miner.log(f"miner stopped with an error: {e!r}")
+
+    def watchdog(self):
+        """Restarts the app when the mining loop stops (its heartbeat has not moved for WATCHDOG_CHECKS checks).
+
+        After Windows sleep an OpenCL call can block forever: the widget keeps running, the card does nothing.
+        The checks count this thread's own wake-ups, so the hours spent asleep do not count on their own.
+        """
+        last, still = None, 0
+        while not self.stop.wait(WATCHDOG_EVERY):
+            beat = self.status.get("beat")
+            if beat is None or self.status.get("state") == "stopped":
+                continue  # not started yet (first-run tuning, self-test) or stopped on purpose
+            still = still + 1 if beat == last else 0
+            last = beat
+            if still >= WATCHDOG_CHECKS:
+                self.miner.log(f"mining loop has not moved for {WATCHDOG_EVERY * WATCHDOG_CHECKS}s "
+                               "(the graphics driver probably hung after sleep) - restarting the miner")
+                restart_app()
 
     def poll_balance(self):
         while not self.stop.is_set():

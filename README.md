@@ -13,6 +13,8 @@ Polski opis jest [niżej](#po-polsku).
   If the driver computes something else, the miner stops instead of sending bad shares.
 - **Stays out of the way.** Mining pauses while a game runs (League of Legends by default) and resumes
   afterwards.
+- **Restarts itself if it hangs.** After Windows sleep a graphics driver can leave the miner stuck. If mining
+  makes no progress for 90 seconds, the app starts itself again (only the app, not your PC).
 - **No fee.** Everything you mine goes to your address.
 - **Open about what it sends.** See [What it sends](#what-it-sends).
 
@@ -145,6 +147,8 @@ Koparka siedzi potem w zasobniku przy zegarze. Lewy klik pokazuje lub chowa wid�
 - **Sprawdza się:** przed kopaniem porównuje wyniki karty z hashem kontrolnym liczonym na procesorze.
 - **Ustępuje grom:** na czas meczu League of Legends pauzuje, potem wznawia. Inne gry dopiszesz w
   `config.json` w polu `games`; `game_power` ustawia moc w trakcie gry (0 = pauza).
+- **Sama się podnosi:** po uśpieniu Windowsa sterownik karty potrafi zawiesić koparkę. Jeśli przez 90 sekund
+  nic nie liczy, program uruchamia się od nowa (sam program, nie komputer).
 - **Bez prowizji:** wszystko, co wykopiesz, trafia na Twój adres.
 - **Co wysyła:** udziały do wybranej puli, zapytanie o saldo do jej strony statystyk oraz — raz przy
   starcie — jedno zapytanie do `bdag.rodvid.pl/miner-ping` z samym numerem wersji (bez adresu, bez danych
